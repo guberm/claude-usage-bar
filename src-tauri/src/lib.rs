@@ -178,26 +178,26 @@ async fn fetch_usage<R: Runtime>(app: tauri::AppHandle<R>) -> Result<UsageData, 
             }
 
             const extractedData = extractUsageData();
-            // Store result in URL hash so Rust can read it
-            window.location.hash = 'TAURI_RESULT:' + encodeURIComponent(JSON.stringify(extractedData));
+            // Store result in document.title so Rust can read it
+            // (window.location.hash is not returned by WebView2's URL API on Windows)
+            document.title = 'TAURI_RESULT:' + encodeURIComponent(JSON.stringify(extractedData));
         })();
     "#;
 
     webview.eval(extraction_script).map_err(|e| format!("Failed to execute JS: {}", e))?;
 
-    // Poll for result in URL hash
-    for _ in 0..20 {
+    // Poll for result in document.title
+    // (window.location.hash is not returned by WebView2's URL API on Windows)
+    for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        if let Ok(url) = webview.url() {
-            let url_str = url.as_str();
-            if let Some(hash_pos) = url_str.find("#TAURI_RESULT:") {
-                let encoded = &url_str[hash_pos + 14..];
-                if let Ok(decoded) = urlencoding::decode(encoded) {
+        if let Ok(title) = webview.title() {
+            if let Some(rest) = title.strip_prefix("TAURI_RESULT:") {
+                if let Ok(decoded) = urlencoding::decode(rest) {
                     match serde_json::from_str::<UsageData>(&decoded) {
                         Ok(data) => {
-                            // Clear the hash
-                            let _ = webview.eval("window.location.hash = '';");
+                            // Clear the title
+                            let _ = webview.eval("document.title = 'Claude';");
                             return Ok(data);
                         }
                         Err(e) => {
@@ -297,12 +297,23 @@ fn show_window_at_tray<R: Runtime>(app: &tauri::AppHandle<R>, tray_x: f64, tray_
             let tray_width_logical = tray_width / scale_factor;
             let tray_height_logical = tray_height / scale_factor;
 
-            // Window size
             let window_width = 320.0;
+            let window_height = 400.0;
 
-            // Position window centered below tray icon
             let pos_x = tray_x_logical + (tray_width_logical / 2.0) - (window_width / 2.0);
-            let pos_y = tray_y_logical + tray_height_logical + 5.0;
+
+            // Position above or below tray icon depending on available screen space
+            let pos_y = if let Ok(Some(monitor)) = window.current_monitor() {
+                let monitor_height = monitor.size().height as f64 / scale_factor;
+                let space_below = monitor_height - (tray_y_logical + tray_height_logical);
+                if space_below < window_height + 10.0 {
+                    tray_y_logical - window_height - 5.0
+                } else {
+                    tray_y_logical + tray_height_logical + 5.0
+                }
+            } else {
+                tray_y_logical + tray_height_logical + 5.0
+            };
 
             let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(pos_x, pos_y)));
             let _ = window.show();
@@ -328,6 +339,12 @@ pub fn run() {
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
 
             // Create menu
+            // On Linux (AppIndicator), click events are not supported, so add Show/Hide item
+            #[cfg(target_os = "linux")]
+            let show_item = MenuItem::with_id(app, "show_hide", "Show/Hide", true, None::<&str>)?;
+            #[cfg(target_os = "linux")]
+            let menu = Menu::with_items(app, &[&show_item, &refresh_item, &quit_item])?;
+            #[cfg(not(target_os = "linux"))]
             let menu = Menu::with_items(app, &[&refresh_item, &quit_item])?;
 
             // Load initial tray icon
@@ -336,13 +353,28 @@ pub fn run() {
                 .unwrap_or_else(|_| app.default_window_icon().unwrap().clone());
 
             // Build the tray icon
-            let _tray = TrayIconBuilder::with_id("main-tray")
+            let tray_builder = TrayIconBuilder::with_id("main-tray")
                 .icon(icon)
                 .title("--%")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
+                .menu(&menu);
+            // On Linux (AppIndicator), click events are not supported - show menu on left click
+            #[cfg(target_os = "linux")]
+            let tray_builder = tray_builder.show_menu_on_left_click(true);
+            #[cfg(not(target_os = "linux"))]
+            let tray_builder = tray_builder.show_menu_on_left_click(false);
+            let _tray = tray_builder
                 .on_menu_event(|app, event| {
                     match event.id.as_ref() {
+                        "show_hide" => {
+                            if let Some(window) = app.get_webview_window("main") {
+                                if window.is_visible().unwrap_or(false) {
+                                    let _ = window.hide();
+                                } else {
+                                    let _ = window.show();
+                                    let _ = window.set_focus();
+                                }
+                            }
+                        }
                         "refresh" => {
                             if let Some(window) = app.get_webview_window("main") {
                                 let _ = window.emit("refresh-requested", ());
